@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Valorant AI Commentator</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body {
+    background:#0a0a0c; color:#e0ddd8; font-family:sans-serif;
+    display:flex; flex-direction:column; align-items:center;
+    padding:24px; gap:14px; min-height:100vh;
+  }
+  h1 { font-size:18px; letter-spacing:.1em; color:#ff4655; text-transform:uppercase; }
+  #status { font-size:12px; color:#55555f; }
+  #status.live  { color:#3ddc84; }
+  #status.error { color:#ff4655; }
+  video {
+    width:100%; max-width:860px; aspect-ratio:16/9;
+    background:#000; border-radius:8px; border:1px solid #1e1e24; display:block;
+  }
+  #commentary {
+    max-width:860px; width:100%; background:#111115;
+    border:1px solid #1e1e24; border-radius:8px;
+    padding:14px 18px; font-style:italic; font-size:15px;
+    min-height:50px; line-height:1.6;
+  }
+  #log {
+    max-width:860px; width:100%; background:#111115;
+    border:1px solid #1e1e24; border-radius:8px;
+    padding:10px 14px; font-size:12px; color:#55555f;
+    max-height:120px; overflow-y:auto;
+    display:flex; flex-direction:column-reverse; gap:3px;
+  }
+  .log-line { color:#555; }
+  .log-line span { color:#bbb; font-style:italic; margin-left:6px; }
+</style>
+</head>
+<body>
+
+<h1>Valorant AI Commentator</h1>
+<div id="status">Connecting…</div>
+<video id="vid" autoplay playsinline></video>
+<div id="commentary">Waiting for commentary…</div>
+<div id="log"></div>
+
+<script>
+// ── Config — set this to your server's IP ─────────────────────────────────
+const SERVER_HOST = location.hostname || "106.192.195.24";
+const WS_URL      = `ws://${SERVER_HOST}:8000/ws`;
+
+const vid       = document.getElementById('vid');
+const statusEl  = document.getElementById('status');
+const commentEl = document.getElementById('commentary');
+const logEl     = document.getElementById('log');
+
+// ── MSE setup ──────────────────────────────────────────────────────────────
+const CODEC = 'video/webm; codecs="vp8,opus"';
+const ms    = new MediaSource();
+vid.src     = URL.createObjectURL(ms);
+
+let sb        = null;
+const queue   = [];
+let appending = false;
+
+function flushQueue() {
+  if (appending || !sb || sb.updating || queue.length === 0) return;
+  appending = true;
+  try {
+    sb.appendBuffer(queue.shift());
+  } catch(e) {
+    console.warn('[MSE] appendBuffer error:', e);
+    appending = false;
+    // If we get a QuotaExceededError, evict old buffered data
+    if (e.name === 'QuotaExceededError' && sb.buffered.length > 0) {
+      const start = sb.buffered.start(0);
+      const end   = sb.buffered.end(0);
+      if (end - start > 10) {
+        sb.remove(start, start + (end - start) / 2);
+      }
+    }
+  }
+}
+
+ms.addEventListener('sourceopen', () => {
+  if (!MediaSource.isTypeSupported(CODEC)) {
+    setStatus('error', 'VP8+Opus WebM not supported in this browser (use Chrome/Firefox)');
+    return;
+  }
+  sb = ms.addSourceBuffer(CODEC);
+  sb.mode = 'sequence';   // critical: MSE manages timestamps, ignore blob timestamps
+  sb.addEventListener('updateend', () => { appending = false; flushQueue(); });
+  sb.addEventListener('error', e => console.error('[MSE] SourceBuffer error', e));
+  console.log('[MSE] SourceBuffer ready');
+});
+
+// ── WebSocket ──────────────────────────────────────────────────────────────
+function connect() {
+  console.log(`[WS] connecting to ${WS_URL}`);
+  setStatus('', 'Connecting…');
+
+  const ws = new WebSocket(WS_URL);
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => {
+    console.log('[WS] connected');
+    setStatus('live', 'Live');
+    // Try to play — browsers need a user gesture for unmuted autoplay
+    vid.muted = false;
+    vid.play().catch(() => {
+      console.warn('[video] autoplay blocked — muting and retrying');
+      vid.muted = true;
+      vid.play().then(() => {
+        // Unmute after first play succeeds
+        setTimeout(() => { vid.muted = false; }, 500);
+      });
+    });
+  };
+
+  ws.onmessage = ({ data }) => {
+    if (!(data instanceof ArrayBuffer) || data.byteLength === 0) return;
+    queue.push(new Uint8Array(data));
+    flushQueue();
+  };
+
+  ws.onclose = (e) => {
+    console.warn('[WS] closed:', e.code, e.reason);
+    setStatus('error', 'Reconnecting…');
+    setTimeout(connect, 3000);
+  };
+
+  ws.onerror = (e) => {
+    console.error('[WS] error:', e);
+    ws.close();
+  };
+}
+
+connect();
+
+// ── Commentary polling ─────────────────────────────────────────────────────
+let lastText = '';
+setInterval(() => {
+  fetch('/commentary')
+    .then(r => r.json())
+    .then(({ text }) => {
+      if (!text || text === lastText) return;
+      lastText       = text;
+      commentEl.textContent = text;
+      const line     = document.createElement('div');
+      line.className = 'log-line';
+      line.innerHTML = `${new Date().toLocaleTimeString()}<span>${text}</span>`;
+      logEl.prepend(line);
+    })
+    .catch(() => {});
+}, 2000);
+
+function setStatus(cls, txt) {
+  statusEl.className   = cls;
+  statusEl.textContent = txt;
+}
+</script>
+</body>
+</html>
